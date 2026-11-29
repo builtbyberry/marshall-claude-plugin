@@ -1,6 +1,6 @@
 ---
 name: release-next
-description: "Recommend the next startable release work from the Marshall store — across every release in flight, or within one. Use when the user says /release-next, what is next, what should I work on, or I have a time budget."
+description: "Recommend the next startable release work from the Marshall store — across every release in flight, or within one. Use when the user says /release-next, what is next, what should I work on, or I have a time budget — and when they ask how their workers are doing or how long merges take."
 ---
 
 # Release Next (Marshall)
@@ -24,6 +24,7 @@ whatever the user actually gave you.
 - `mcp__plugin_marshall_marshall__release_status` — who holds what + drift
 - `mcp__plugin_marshall_marshall__release_get` — the full release document
 - `mcp__plugin_marshall_marshall__needs_you_list` — what in the workspace is waiting on a person
+- `mcp__plugin_marshall_marshall__worker_performance` — how each worker did: time to merge, findings that needed fixing, rework and red CI
 
 If those tools aren't available (the MCP server isn't connected), fall back to
 the `marshall` CLI: `marshall next --release <version> --json`. Same data, secondary path
@@ -31,6 +32,22 @@ the `marshall` CLI: `marshall next --release <version> --json`. Same data, secon
 do have to ask the user which release.
 
 ## Procedure
+
+**Asked how the workers are doing, not what to work on** ("how are my agents
+doing?", "how long do merges take?") → answer that alone, and skip the steps
+below: call `mcp__plugin_marshall_marshall__worker_performance { view: "summary", days: <7, 30 or 90 if
+the user named a window, else omit for 30> }` and report each worker (owner, then
+agent; an agent of `null` on a person is by hand), in the order returned — never
+ranked — with its merged-part count and median and p90 time to merge (`time_to_merge`
+is null for a worker with no credited merge: say "no merge"), the findings fixed
+after hand-back with their `per_merged_part` (`findings_needing_fixes.after_hand_back`;
+the while-working fixes are its own review and are never a rate), its reopens and
+hand-backs (`rework`), and its red runs and merges after red (`red_ci`). Leave out a
+measure that is zero for every worker. Name each non-zero `unattributed` count
+(`merged_parts`, `findings`, `reopens`, `red_runs`): work no worker could be credited
+with. Refused
+`worker_performance_disabled` → say worker performance is not turned on for this
+workspace, and stop there.
 
 1. **Scope it from what the user said. Never ask for a release they didn't name.**
    - Named a release → `{ release: "<version-or-slug>" }`. Add `project` only to

@@ -26,7 +26,7 @@ const CHECK_BACKOFF_MS = 60_000
  * lands late must not be reported as not recorded.
  */
 const STORE_WAIT_MS = 3_000
-const WAITED_FOR = ['release_list', 'my_claims', 'release_get', 'touch_conflicts', 'heartbeat_claim'] as const
+const WAITED_FOR = ['release_list', 'my_claims', 'release_get', 'autonomy_get', 'touch_conflicts', 'heartbeat_claim'] as const
 /**
  * The store's own bounds on record_touches: 100 paths a call and 500 a claim
  * (RecordTouchesTool, LiveTouchesService). Files past 500 are not reported;
@@ -58,6 +58,7 @@ const PAUSE_EXEMPT = new Set<string>([
     'lenses_get',
     'lenses_applicable',
     'worker_list',
+    'worker_performance',
     'autonomy_get',
     'heartbeat_claim',
     'release_claim',
@@ -75,6 +76,7 @@ const OWN_TOOLS = [
   'my_claims',
   'heartbeat_claim',
   'release_get',
+  'autonomy_get',
   'set_component_state',
   'component_update',
   'touch_conflicts',
@@ -132,6 +134,35 @@ type ReleaseDocument = {
   autonomy?: Autonomy
   dispatch_runs?: { closed_at?: string | null }[]
 }
+
+/**
+ * A part in release_get's summary view: no notes, no topic branch, no
+ * approval, and its autonomy values bare (no layer they came from).
+ */
+type ComponentIndex = {
+  id: string
+  slug: string
+  state: string
+  pull_request: { number: number | null; url: string | null } | null
+  autonomy?: { level?: string | null } | null
+}
+
+/**
+ * release_get's summary view: small enough for the MCP client whatever the
+ * release holds. It carries no release autonomy and no runs, only how many
+ * runs are open (`dispatch_run_count`; absent on an older store).
+ */
+type ReleaseIndex = { slug: string; components: ComponentIndex[]; dispatch_run_count?: number }
+
+/** autonomy_get's answer, for a part or a release. */
+type PolicyRead = { enabled?: boolean; policy?: Policy }
+
+/**
+ * What one guard run has read, by release id: the summary first, the full
+ * document only where the summary shows a gate could apply. A read that
+ * failed stays failed for the rest of the run.
+ */
+type Reads = { indexes: Map<string, Promise<ReleaseIndex>>; documents: Map<string, Promise<ReleaseDocument>> }
 
 type Checkout = { root: string; branch: string }
 
@@ -203,9 +234,18 @@ const loopClaims = new Map<string, Set<string>>()
 const pauseToasted = new Set<string>()
 
 /**
- * Reads a Marshall tool's JSON answer out of its first text block.
+ * How much of an answer that is not JSON the error quotes: its first line,
+ * cut short. The MCP client's "exceeds maximum allowed tokens" message says
+ * the size there; the path it saved the output to comes after.
  */
-const parse = <T>(result: McpToolResult): T => {
+const QUOTED_CHARS = 80
+
+/**
+ * Reads a Marshall tool's JSON answer out of its first text block. An answer
+ * that is not JSON (the MCP client's own message for a result past its output
+ * limit is one) names the tool and quotes how it starts.
+ */
+const parse = <T>(tool: string, result: McpToolResult): T => {
   const block = result.content.find(content => content.type === 'text')
   const text = block?.type === 'text' ? block.text : undefined
 
@@ -213,24 +253,31 @@ const parse = <T>(result: McpToolResult): T => {
     throw new Error(text ?? 'Marshall returned no text')
   }
 
-  return JSON.parse(text) as T
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new Error(`Marshall's ${tool} answer was not JSON: "${(text.split('\n')[0] ?? '').slice(0, QUOTED_CHARS)}"`)
+  }
 }
+
+/** The store did not answer within STORE_WAIT_MS: a slow store, which may answer a second ask. */
+class StoreLate extends Error {}
 
 const call = async <T>($: EngineInterface, tool: (typeof OWN_TOOLS)[number], args?: Record<string, unknown>): Promise<T> => {
   const answer = $.mcp.call(server, tool, args)
 
   if (!(WAITED_FOR as readonly string[]).includes(tool)) {
-    return parse<T>(await answer)
+    return parse<T>(tool, await answer)
   }
 
   const stop = new AbortController()
   const late = $.clock.sleep(STORE_WAIT_MS, { signal: stop.signal }).then(
-    () => Promise.reject(new Error(`the store did not answer ${tool} within ${STORE_WAIT_MS / 1000} s`)),
+    () => Promise.reject(new StoreLate(`the store did not answer ${tool} within ${STORE_WAIT_MS / 1000} s`)),
     () => new Promise<never>(() => {}),
   )
 
   try {
-    return parse<T>(await Promise.race([answer, late]))
+    return parse<T>(tool, await Promise.race([answer, late]))
   } finally {
     stop.abort()
   }
@@ -326,6 +373,16 @@ const pausedText = (pause: Pause): string =>
   ].join(' ')
 
 const looksRefused = (message: string): boolean => /permission|not allowed|denied|refused|classifier|auto mode/i.test(message)
+
+/**
+ * Why autonomy_get could not be read, for an unchecked note: a refused read names
+ * the allow rule, since that is the one fix for it, as the edit check does.
+ */
+const policyCause = (error: unknown): string => {
+  const message = errorText(error)
+
+  return looksRefused(message) ? `the store refused the read; ${ALLOW_RULE}` : message
+}
 
 const run = async ($: EngineInterface, argv: string[]): Promise<string | undefined> => {
   const ran = await $.process.run(argv)
@@ -436,6 +493,17 @@ const look = async ($: EngineInterface): Promise<Seen | undefined> => {
   return { place, releases, claims, localClaims, release: currentRelease(releases, localClaims, place) }
 }
 
+const releaseOf = (seen: Seen, claim: Claim): ReleaseSummary | undefined => seen.releases.find(release => release.claims.some(owned => owned.id === claim.id))
+
+const fullDocument = ($: EngineInterface, release: ReleaseSummary): Promise<ReleaseDocument> =>
+  call<ReleaseDocument>($, 'release_get', { project: release.project, release: release.slug, view: 'full' })
+
+const workIn = (document: ReleaseDocument, claim: Claim, release: ReleaseSummary): Held | undefined => {
+  const component = document.components.find(candidate => candidate.id === claim.component_id)
+
+  return component === undefined ? undefined : { claim, release, component, releaseBranch: document.config.release_branch, document }
+}
+
 /**
  * The components held from this checkout (or the given claims), each with
  * its release.
@@ -445,23 +513,70 @@ const held = async ($: EngineInterface, seen: Seen, claims: Claim[] = seen.local
   const documents = new Map<string, ReleaseDocument>()
 
   for (const claim of claims) {
-    const release = seen.releases.find(candidate => candidate.claims.some(owned => owned.id === claim.id))
+    const release = releaseOf(seen, claim)
 
     if (release === undefined) {
       continue
     }
 
-    const document =
-      documents.get(release.id) ?? (await call<ReleaseDocument>($, 'release_get', { project: release.project, release: release.slug, view: 'full' }))
+    const document = documents.get(release.id) ?? (await fullDocument($, release))
     documents.set(release.id, document)
-    const component = document.components.find(candidate => candidate.id === claim.component_id)
+    const work = workIn(document, claim, release)
 
-    if (component !== undefined) {
-      found.push({ claim, release, component, releaseBranch: document.config.release_branch, document })
+    if (work !== undefined) {
+      found.push(work)
     }
   }
 
   return found
+}
+
+const newReads = (): Reads => ({ indexes: new Map(), documents: new Map() })
+
+const once = <T>(reads: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> => {
+  const known = reads.get(key)
+
+  if (known !== undefined) {
+    return known
+  }
+
+  const reading = read()
+
+  reading.catch(() => undefined)
+  reads.set(key, reading)
+
+  return reading
+}
+
+const indexOf = ($: EngineInterface, reads: Reads, release: ReleaseSummary): Promise<ReleaseIndex> =>
+  once(reads.indexes, release.id, () => call<ReleaseIndex>($, 'release_get', { project: release.project, release: release.slug, view: 'summary' }))
+
+/**
+ * The release in full, for the merge and create guards: asked a second time when
+ * the store was only slow, since a refusal on an unread release would otherwise
+ * hold an approved merge over one blip. An answer past the client's output limit
+ * is not asked again: it comes back the same.
+ */
+const documentOf = ($: EngineInterface, reads: Reads, release: ReleaseSummary): Promise<ReleaseDocument> =>
+  once(reads.documents, release.id, () =>
+    fullDocument($, release).catch((error: unknown) => (error instanceof StoreLate ? fullDocument($, release) : Promise.reject(error))),
+  )
+
+/** The levels that hold an autonomous claim's pull request back. */
+const GATING_LEVELS = ['suggest', 'pr_and_wait']
+
+/** Why a check could not be made, as one note; nothing when every check was made. */
+const asUnchecked = (reasons: string[]): { unchecked: string } | undefined => (reasons.length === 0 ? undefined : { unchecked: reasons.join('; ') })
+
+/**
+ * A claim's release and its part in that release's summary, read once per
+ * guard run.
+ */
+const entryOf = async ($: EngineInterface, reads: Reads, seen: Seen, claim: Claim): Promise<{ release: ReleaseSummary; entry: ComponentIndex } | undefined> => {
+  const release = releaseOf(seen, claim)
+  const entry = release === undefined ? undefined : (await indexOf($, reads, release)).components.find(candidate => candidate.id === claim.component_id)
+
+  return release === undefined || entry === undefined ? undefined : { release, entry }
 }
 
 const counted = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? '' : 's'}`
@@ -816,23 +931,36 @@ const gatingClaims = async ($: EngineInterface, seen: Seen, branches: (string | 
   }
 
   const worktrees = await repoWorktrees($, seen.place.root)
-  const releaseOf = (claim: Claim): ReleaseSummary | undefined => seen.releases.find(release => release.claims.some(owned => owned.id === claim.id))
   const fromHere = (claim: Claim): boolean => claim.worktree !== null && worktrees?.has(claim.worktree) === true
   const named = [seen.release, ...branches.map(branch => releaseByBranch(seen.releases, branch, seen.place.root))]
   const projects = new Set(
-    [...named, ...candidates.filter(fromHere).map(releaseOf)].flatMap(release => (release === undefined ? [] : [release.project])),
+    [...named, ...candidates.filter(fromHere).map(claim => releaseOf(seen, claim))].flatMap(release => (release === undefined ? [] : [release.project])),
   )
 
   if (worktrees === undefined && projects.size === 0) {
     return { unchecked: "could not list this repository's worktrees to tell which claims could own this pull request" }
   }
 
-  return candidates.filter(claim => fromHere(claim) || projects.has(releaseOf(claim)?.project ?? ''))
+  return candidates.filter(claim => fromHere(claim) || projects.has(releaseOf(seen, claim)?.project ?? ''))
 }
+
+const suggestDenial = (slug: string, level: Setting | undefined, verb: 'create' | 'merge'): Denial =>
+  verb === 'create'
+    ? {
+        deny: `Marshall: ${slug} is at autonomy level suggest${fromLayer(level)} and this claim is autonomous, so it reports back instead of opening a pull request. Write up what you found and stop; a person decides what lands.`,
+        toast: `Marshall held a pull request: ${slug} is at level suggest`,
+      }
+    : {
+        deny: `Marshall: ${slug} is at autonomy level suggest${fromLayer(level)} and this claim is autonomous: it does not land. Report back and stop.`,
+        toast: `Marshall held a merge: ${slug} is at level suggest`,
+      }
 
 /**
  * Before `gh pr create`: an autonomous claim at level suggest reports back
- * instead of opening a pull request.
+ * instead of opening a pull request. Only a part the summary shows at suggest
+ * is read in full (its topic branch is not in the summary); when that read
+ * fails, autonomy_get decides and the pull request is held as that part's
+ * (it fails closed: a person can open it themselves).
  */
 const guardCreate = async ($: EngineInterface, gh: GhCall): Promise<Denial | { unchecked: string } | undefined> => {
   const seen = await look($)
@@ -848,16 +976,245 @@ const guardCreate = async ($: EngineInterface, gh: GhCall): Promise<Denial | { u
     return claims
   }
 
-  const work = (await held($, seen, claims)).find(({ component }) => component.topic_branch === branch)
+  const reads = newReads()
+  const unread: string[] = []
 
-  if (work === undefined || !isGated(work) || levelOf(work)?.value !== 'suggest') {
+  for (const claim of claims) {
+    const found = await entryOf($, reads, seen, claim)
+
+    if (found === undefined || found.entry.autonomy?.level !== 'suggest') {
+      continue
+    }
+
+    const { release, entry } = found
+
+    let document: ReleaseDocument
+
+    try {
+      document = await documentOf($, reads, release)
+    } catch (error) {
+      const verdict = await partFromPolicy($, entry, release, errorText(error), 'create', false)
+
+      if (verdict !== undefined && 'deny' in verdict) {
+        return verdict
+      }
+
+      if (verdict !== undefined) {
+        unread.push(verdict.unchecked)
+      }
+
+      continue
+    }
+
+    const work = workIn(document, claim, release)
+
+    if (work === undefined || work.component.topic_branch !== branch) {
+      continue
+    }
+
+    return isGated(work) && levelOf(work)?.value === 'suggest' ? suggestDenial(work.component.slug, levelOf(work), 'create') : undefined
+  }
+
+  return asUnchecked(unread)
+}
+
+/**
+ * Whether this held part owns the pull request: its recorded PR number when
+ * it has one, else its topic branch.
+ */
+const ownsPr = (component: Component, pr: PullRequest): boolean =>
+  component.pull_request?.number != null ? component.pull_request.number === pr.number : component.topic_branch === pr.headRefName
+
+/** The part's own check: the level it is held to, and the approval it waits for. */
+const partVerdict = (work: Held): Denial | undefined => {
+  if (!isGated(work)) {
     return undefined
   }
 
-  return {
-    deny: `Marshall: ${work.component.slug} is at autonomy level suggest${fromLayer(levelOf(work))} and this claim is autonomous, so it reports back instead of opening a pull request. Write up what you found and stop; a person decides what lands.`,
-    toast: `Marshall held a pull request: ${work.component.slug} is at level suggest`,
+  const level = levelOf(work)
+
+  if (level?.value === 'suggest') {
+    return suggestDenial(work.component.slug, level, 'merge')
   }
+
+  if (level?.value === 'pr_and_wait' && (work.component.autonomy?.approval ?? null) === null) {
+    return {
+      deny: `Marshall: ${work.component.slug} is at autonomy level pr_and_wait${fromLayer(level)} and no person has approved its merge. Leave the PR open and the part proposed: a person must click Approve merge for the part on the release page in Marshall. Once they have, merge with --match-head-commit set to the head the approval names, if it names one.`,
+      toast: `Marshall held a merge: ${work.component.slug} waits for a person's approval`,
+    }
+  }
+
+  return undefined
+}
+
+/**
+ * A gated part whose release could not be read in full: autonomy_get says
+ * whether autonomy is on and the part's level. With autonomy on, a part that
+ * could own the pull request is held as if it did (it fails closed: a person
+ * can open or merge it themselves). `owns` is true when the part's recorded PR
+ * number is this PR's; false when only its topic branch, which was not read,
+ * could tell. At pr_and_wait the merge is held, as the approval is unknown too.
+ */
+const partFromPolicy = async (
+  $: EngineInterface,
+  entry: ComponentIndex,
+  release: ReleaseSummary,
+  cause: string,
+  verb: 'create' | 'merge',
+  owns: boolean,
+): Promise<Denial | { unchecked: string } | undefined> => {
+  let read: PolicyRead
+
+  try {
+    read = await call<PolicyRead>($, 'autonomy_get', { component: entry.id })
+  } catch (error) {
+    return { unchecked: `Marshall could not read ${release.slug} in full (${cause}) nor ${entry.slug}'s autonomy policy (${policyCause(error)})` }
+  }
+
+  const level = read.policy?.level
+
+  if (read.enabled !== true) {
+    return undefined
+  }
+
+  const unknownOwner = `Marshall could not read release ${release.slug} in full to tell whether this pull request is that part's (${cause})`
+
+  if (level?.value === 'suggest') {
+    if (owns) {
+      return suggestDenial(entry.slug, level, verb)
+    }
+
+    return verb === 'create'
+      ? {
+          deny: `Marshall: ${entry.slug} is at autonomy level suggest${fromLayer(level)} and this claim is autonomous, so it reports back instead of opening a pull request, and ${unknownOwner}. It holds the pull request as if it were: write up what you found and stop. A person can open it themselves.`,
+          toast: `Marshall held a pull request: it could not read ${release.slug} to tell whether it is ${entry.slug}'s`,
+        }
+      : {
+          deny: `Marshall: ${entry.slug} is at autonomy level suggest${fromLayer(level)} and this claim is autonomous: it does not land, and ${unknownOwner}. It holds the merge as if it were: report back and stop. A person can merge it themselves.`,
+          toast: `Marshall held a merge: it could not read ${release.slug} to tell whether it is ${entry.slug}'s`,
+        }
+  }
+
+  if (verb === 'merge' && level?.value === 'pr_and_wait') {
+    const unread = owns
+      ? `Marshall could not read release ${release.slug} in full to see whether a person approved its merge (${cause})`
+      : `Marshall could not read release ${release.slug} in full to tell whether this pull request is that part's or whether a person approved its merge (${cause})`
+
+    return {
+      deny: `Marshall: ${entry.slug} is at autonomy level pr_and_wait${fromLayer(level)} and this claim is autonomous, but ${unread}. It holds the merge: leave the PR open and the part proposed, and stop. Approving the merge in Marshall does not clear this while the release cannot be read in full; a person can merge it themselves.`,
+      toast: owns
+        ? `Marshall held a merge: it could not read ${release.slug} to see ${entry.slug}'s approval`
+        : `Marshall held a merge: it could not read ${release.slug} to tell whether it is ${entry.slug}'s`,
+    }
+  }
+
+  return undefined
+}
+
+/**
+ * The part check of a merge, from the summary first: a part the summary shows
+ * owned by another PR, or at a level that holds nothing back, is never read
+ * in full. Claims are checked in order and the first part that owns the PR
+ * decides.
+ */
+const guardPartMerge = async ($: EngineInterface, seen: Seen, claims: Claim[], before: PullRequest, reads: Reads): Promise<Denial | { unchecked: string } | undefined> => {
+  const unread: string[] = []
+
+  for (const claim of claims) {
+    const found = await entryOf($, reads, seen, claim)
+
+    if (found === undefined) {
+      continue
+    }
+
+    const { release, entry } = found
+    const recorded = entry.pull_request?.number ?? null
+
+    if (recorded !== null && recorded !== before.number) {
+      continue
+    }
+
+    if (!GATING_LEVELS.includes(entry.autonomy?.level ?? '')) {
+      if (recorded !== null) {
+        return undefined
+      }
+
+      continue
+    }
+
+    let document: ReleaseDocument
+
+    try {
+      document = await documentOf($, reads, release)
+    } catch (error) {
+      const verdict = await partFromPolicy($, entry, release, errorText(error), 'merge', recorded !== null)
+
+      if (recorded !== null || (verdict !== undefined && 'deny' in verdict)) {
+        return verdict
+      }
+
+      if (verdict !== undefined) {
+        unread.push(verdict.unchecked)
+      }
+
+      continue
+    }
+
+    const work = workIn(document, claim, release)
+
+    if (work !== undefined && ownsPr(work.component, before)) {
+      return partVerdict(work)
+    }
+  }
+
+  return asUnchecked(unread)
+}
+
+/**
+ * The release PR's check, from the summary first: with no autonomous run open
+ * on the release there is nothing to wait for. When the full document cannot
+ * be read, autonomy_get still clears a release whose autonomy is off or whose
+ * merge to main is agent; otherwise it runs, unchecked, and says why (it fails
+ * open here: the store still refuses the deploy's merging step until a person
+ * approves the release).
+ */
+const guardReleaseMerge = async ($: EngineInterface, releasePr: ReleaseSummary, reads: Reads): Promise<Denial | { unchecked: string } | undefined> => {
+  if ((await indexOf($, reads, releasePr)).dispatch_run_count === 0) {
+    return undefined
+  }
+
+  let document: ReleaseDocument
+
+  try {
+    document = await documentOf($, reads, releasePr)
+  } catch (error) {
+    const cause = errorText(error)
+    let read: PolicyRead
+
+    try {
+      read = await call<PolicyRead>($, 'autonomy_get', { project: releasePr.project, release: releasePr.slug })
+    } catch (policyError) {
+      return { unchecked: `Marshall could not read ${releasePr.slug} in full (${cause}) nor its autonomy policy (${policyCause(policyError)})` }
+    }
+
+    return read.enabled !== true || read.policy?.merge_to_main?.value !== 'person'
+      ? undefined
+      : {
+          unchecked: `an autonomous run is open on ${releasePr.slug} and its merge to main needs a person, but Marshall could not read it in full to see whether a person approved it (${cause}); the store still refuses the deploy's merging step until one has`,
+        }
+  }
+
+  const autonomy = document.autonomy
+  const isDriven = (document.dispatch_runs ?? []).some(run => run.closed_at === null || run.closed_at === undefined)
+
+  if (autonomy?.enabled === true && isDriven && autonomy.policy?.merge_to_main?.value === 'person' && (autonomy.approval ?? null) === null) {
+    return {
+      deny: `Marshall: ${releasePr.slug}'s merge to main needs a person${fromLayer(autonomy.policy.merge_to_main)}, an autonomous run is open on it, and no person has approved the release. Stop: a person must click Approve merge on the release page in Marshall, or merge it themselves.`,
+      toast: `Marshall held a merge: ${releasePr.slug} needs a person to merge to main`,
+    }
+  }
+
+  return undefined
 }
 
 /**
@@ -865,7 +1222,8 @@ const guardCreate = async ($: EngineInterface, gh: GhCall): Promise<Denial | { u
  * findings (release-wide, as findings carry no PR). For an autonomous claim it
  * also waits for a person: a part's PR at level suggest or at pr_and_wait
  * with no approval, and the release PR while its merge to main needs a person
- * and nobody has approved it.
+ * and nobody has approved it. It reads each release's summary first and the
+ * full document only where the summary shows a gate could apply.
  */
 const guardMerge = async ($: EngineInterface, before: PullRequest | undefined): Promise<Denial | { unchecked: string } | undefined> => {
   const seen = await look($)
@@ -891,48 +1249,22 @@ const guardMerge = async ($: EngineInterface, before: PullRequest | undefined): 
     return undefined
   }
 
+  const reads = newReads()
   const claims = await gatingClaims($, seen, [before.baseRefName, before.headRefName])
-  const partUnchecked = Array.isArray(claims) ? undefined : claims
-  const work = (await held($, seen, Array.isArray(claims) ? claims : [])).find(({ component }) =>
-    component.pull_request?.number != null ? component.pull_request.number === before.number : component.topic_branch === before.headRefName,
-  )
+  const part = Array.isArray(claims) ? await guardPartMerge($, seen, claims, before, reads) : claims
 
-  if (work !== undefined && isGated(work)) {
-    const level = levelOf(work)
-
-    if (level?.value === 'suggest') {
-      return {
-        deny: `Marshall: ${work.component.slug} is at autonomy level suggest${fromLayer(level)} and this claim is autonomous: it does not land. Report back and stop.`,
-        toast: `Marshall held a merge: ${work.component.slug} is at level suggest`,
-      }
-    }
-
-    if (level?.value === 'pr_and_wait' && (work.component.autonomy?.approval ?? null) === null) {
-      return {
-        deny: `Marshall: ${work.component.slug} is at autonomy level pr_and_wait${fromLayer(level)} and no person has approved its merge. Leave the PR open and the part proposed: a person must click Approve merge for the part on the release page in Marshall. Once they have, merge with --match-head-commit set to the head the approval names, if it names one.`,
-        toast: `Marshall held a merge: ${work.component.slug} waits for a person's approval`,
-      }
-    }
+  if (part !== undefined && 'deny' in part) {
+    return part
   }
 
   const releasePr = releaseByBranch(seen.releases, before.headRefName, seen.place.root)
+  const whole = releasePr === undefined ? undefined : await guardReleaseMerge($, releasePr, reads)
 
-  if (releasePr === undefined) {
-    return partUnchecked
+  if (whole !== undefined && 'deny' in whole) {
+    return whole
   }
 
-  const document = await call<ReleaseDocument>($, 'release_get', { project: releasePr.project, release: releasePr.slug, view: 'full' })
-  const autonomy = document.autonomy
-  const isDriven = (document.dispatch_runs ?? []).some(run => run.closed_at === null || run.closed_at === undefined)
-
-  if (autonomy?.enabled === true && isDriven && autonomy.policy?.merge_to_main?.value === 'person' && (autonomy.approval ?? null) === null) {
-    return {
-      deny: `Marshall: ${releasePr.slug}'s merge to main needs a person${fromLayer(autonomy.policy.merge_to_main)}, an autonomous run is open on it, and no person has approved the release. Stop: a person must click Approve merge on the release page in Marshall, or merge it themselves.`,
-      toast: `Marshall held a merge: ${releasePr.slug} needs a person to merge to main`,
-    }
-  }
-
-  return partUnchecked
+  return asUnchecked([part, whole].flatMap(check => (check === undefined ? [] : [check.unchecked])))
 }
 
 const heldWorkText = async ($: EngineInterface): Promise<string | undefined> => {
@@ -1372,7 +1704,7 @@ export const register: Register = on => {
 
     if (verdict !== undefined) {
       unchecked = `Marshall did not check this ${gh.verb === 'merge' ? 'merge' : 'pull request'} (${verdict.unchecked}); it ran unchecked.`
-      $.ui.toast(unchecked)
+      $.ui.toast(unchecked.replaceAll(ALLOW_RULE, ALLOW_HINT))
     }
 
     const ran = await next(e)
