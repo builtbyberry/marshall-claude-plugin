@@ -99,7 +99,7 @@ nearest `.claude/release-config.json` or `.agents/release-config.json` setting
   k claims held here · N findings open` — `no claim here` when it holds none, and
   `N high open` while the release has untriaged highs. The release is the one a
   claim taken here belongs to, else the one the `release/<slug>` branch names.
-  Notes follow it: `idle, not beating`, `lease lost`, `beat refused: allow its 8 store tools (…)`,
+  Notes follow it: `idle, not beating`, `lease lost`, `beat refused: allow its 9 store tools (…)`,
   `not recorded: …`, `declared elsewhere: <file>`.
 - **Refuses a merge the store says should wait.** `gh pr merge` is refused while
   the release has untriaged high findings (open highs; a deferred finding is a
@@ -162,9 +162,33 @@ worktree, so a release-parallel subagent's claim counts too), the mod refuses:
 | `gh pr merge` of the release PR (its head is `release/<slug>`) | an autonomous run is open on the release, its merge to main is `person`, and no person has approved the release |
 
 A **supervised** claim is never held to the level: the person's word in chat is
-enough. A store that reports no `mode` or no `autonomy` gates nothing. If the policy
-cannot be read (`release_get` fails), the command runs and the agent and a toast say
-it ran unchecked, as for the merge guard.
+enough. A store that reports no `mode` or no `autonomy` gates nothing.
+
+The guard reads each release's summary (`release_get` `view: "summary"`) and reads
+the full document only where the summary shows a gate could apply: an autonomous
+claim's part at `suggest` or `pr_and_wait` that could own the PR, or a release with
+an autonomous run open. A release's full document can be larger than the MCP client
+returns (it answers with an "exceeds maximum allowed tokens" message instead), so:
+
+- **It fails closed** for an autonomous part that could own the PR once
+  `autonomy_get` says autonomy is on: a part at `suggest` is refused a create
+  or a merge, and a part at `pr_and_wait` a merge, when the full document that
+  would show its topic branch or its approval cannot be read. The refusal names
+  the cause; a person can open or merge the PR themselves. Without the full
+  document only a recorded PR number rules a PR in or out as the part's; with
+  none, no PR is ruled out, the release PR included: a session
+  holding such a claim leaves the release PR to a person. A full read the store
+  was only slow to answer (no answer within three seconds) is asked once more
+  before that; an answer past the output limit is not, since it comes back the same.
+- **It fails open** everywhere else, naming the cause: a part whose policy
+  `autonomy_get` cannot read either, and the release PR while a run is open and
+  its merge to main is `person` (the store still refuses the deploy's `merging`
+  step until a person approves the release). `autonomy_get` still clears a
+  part, or a release, whose autonomy is off, and a release whose merge to main
+  is `agent`.
+- If the store cannot be read at all, the command runs and the agent and a toast
+  say it ran unchecked, as for the merge guard. An answer that is not JSON is
+  named as such, with the tool and the first characters of what came back.
 
 **A paused claim stops its worker**, supervised or autonomous. The mod learns the
 pause from `my_claims` (`paused_at`, `paused_by`), from its own heartbeat refused
@@ -174,7 +198,7 @@ taken in this checkout, a subagent for the claim it beat itself — and every ed
 that claim's worktree is refused, naming who paused it and when. Still allowed: Marshall's
 reads (`release_get`, `release_next`, `release_status`, `release_list`,
 `release_changelog`, `project_list`, `my_claims`, `dispatch_get`, `lenses_get`,
-`lenses_applicable`, `worker_list`, `autonomy_get`), `heartbeat_claim`, `release_claim`
+`lenses_applicable`, `worker_list`, `worker_performance`, `autonomy_get`), `heartbeat_claim`, `release_claim`
 (handing the claim back), `worker_resume` (the store decides who may resume) and
 `ToolSearch`. The status line shows `paused by <name>`. A beat that succeeds, a
 `my_claims` that shows it unpaused, or the claim ending (a stop revokes it) lifts it:
@@ -238,17 +262,17 @@ heredocs) are not seen.
 
 ### Auto mode
 
-The mod calls eight store tools itself: `release_list`, `my_claims`,
-`heartbeat_claim`, `release_get`, `set_component_state`, `component_update`,
-`touch_conflicts` and `record_touches`.
+The mod calls nine store tools itself: `release_list`, `my_claims`,
+`heartbeat_claim`, `release_get`, `autonomy_get`, `set_component_state`,
+`component_update`, `touch_conflicts` and `record_touches`.
 On Claude Code 2.1.319 its calls skip the auto-mode classifier ("called by
 plugin marshall"), on a timer tick too, with or without an allow rule — proven
 headlessly against a tool that had no allow rule. Its `tool.check` hook answers
-allow for those eight tools only, only for calls this plugin makes, and never over
+allow for those nine tools only, only for calls this plugin makes, and never over
 a deny beneath it; the model's own Marshall calls are left to your rules.
 
 On a build where a call is still refused, the status line and toast point here,
-and the agent's note names the rule in full. Allow the eight tools in your settings:
+and the agent's note names the rule in full. Allow the nine tools in your settings:
 
 ```json
 {
@@ -258,6 +282,7 @@ and the agent's note names the rule in full. Allow the eight tools in your setti
       "mcp__plugin_marshall_marshall__my_claims",
       "mcp__plugin_marshall_marshall__heartbeat_claim",
       "mcp__plugin_marshall_marshall__release_get",
+      "mcp__plugin_marshall_marshall__autonomy_get",
       "mcp__plugin_marshall_marshall__set_component_state",
       "mcp__plugin_marshall_marshall__component_update",
       "mcp__plugin_marshall_marshall__touch_conflicts",

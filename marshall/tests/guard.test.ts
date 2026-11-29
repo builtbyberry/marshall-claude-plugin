@@ -31,6 +31,8 @@ type Fixture = {
   conflicts?: (args: Record<string, unknown>) => unknown[]
   thrown?: Record<string, string>
   hanging?: string[]
+  /** How many full release_get reads stay pending before one answers. */
+  slowFullReads?: number
   switchedOff?: boolean
   realPaths?: Record<string, string>
   mode?: string
@@ -42,7 +44,72 @@ type Fixture = {
   toolAnswers?: Record<string, { text: string; isError?: boolean }>
   worktrees?: string[] | null
   foreignClaim?: boolean
+  /** The full release document is past the MCP client's output limit; the summary still answers. */
+  oversized?: boolean
+  /** A store older than the summary's open-run count. */
+  noRunCount?: boolean
+  /** What the summary view answers instead of JSON. */
+  summaryText?: string
 }
+
+/**
+ * The text the MCP client hands back, as a successful answer, for a result
+ * past its output limit (Claude Code 2.1.332, measured through the mod's own
+ * $.mcp.call on the worker-performance release).
+ */
+const TOO_LARGE = [
+  'Error: result (132,096 characters across 1 line) exceeds maximum allowed tokens. Output has been saved to /Users/someone/.claude/projects/p/s/tool-results/mcp-plugin_marshall_marshall-release_get-1.txt.',
+  'Format: Plain text',
+  'Search within the file for specific content, and use jq if the content is JSON.',
+].join('\n')
+
+type FixtureComponent = {
+  id: string
+  slug: string
+  title: string
+  notes: string
+  state: string
+  topic_branch: string
+  pull_request: { number: number; url: string } | null
+  autonomy?: Record<string, unknown>
+}
+
+/**
+ * release_get's summary view, projected from the full document the way the
+ * store projects it (InteractsWithReleaseStore::releaseSummaryView and
+ * componentIndexEntry): no notes, topic branch or approval on a part, its
+ * autonomy values bare, and no release autonomy or runs, only how many runs
+ * are open.
+ */
+const summaryOf = (
+  document: { slug: string; config: Record<string, unknown>; components: FixtureComponent[]; dispatch_runs?: { closed_at: string | null }[] },
+  modes: Record<string, string | undefined>,
+  withRunCount: boolean,
+) => ({
+  slug: document.slug,
+  config: document.config,
+  components: document.components.map(component => {
+    const policy = (component.autonomy as { policy?: Record<string, { value: unknown }> } | undefined)?.policy
+
+    return {
+      id: component.id,
+      slug: component.slug,
+      title: component.title,
+      state: component.state,
+      startable: false,
+      startable_reason: 'held',
+      blocked_by: [],
+      pull_request: component.pull_request,
+      merge_sha: null,
+      mode: modes[component.id] ?? null,
+      marked_by: null,
+      autonomy: policy === undefined ? null : { agent_ok: policy.agent_ok?.value, level: policy.level?.value, merge_to_main: policy.merge_to_main?.value },
+      gates: [],
+    }
+  }),
+  findings: [],
+  ...(withRunCount ? { dispatch_run_count: (document.dispatch_runs ?? []).filter(run => run.closed_at === null).length } : {}),
+})
 
 /** Where a claim from another repository on this Mac was taken. */
 const FOREIGN_WORKTREE = '/work/laravel-swarm-worktrees/realtime-dispatch-fanout'
@@ -84,6 +151,7 @@ const engine = (on: On, fixture: Fixture = {}) => {
     conflicts = () => [],
     thrown = {},
     hanging = [],
+    slowFullReads = 0,
     switchedOff = false,
     realPaths = {},
     mode,
@@ -95,6 +163,9 @@ const engine = (on: On, fixture: Fixture = {}) => {
     toolAnswers = {},
     worktrees = [ROOT, '/work/swarm-release-manager-touches'],
     foreignClaim = false,
+    oversized = false,
+    noRunCount = false,
+    summaryText,
   } = fixture
   const calls: { tool: string; args: Record<string, unknown> }[] = []
   const statuses: (string | undefined)[] = []
@@ -170,11 +241,18 @@ const engine = (on: On, fixture: Fixture = {}) => {
   })
   // A store that never answers: its calls stay pending, and the mod's wait for
   // them is the one sleep that comes due.
-  on('clock.sleep', () => (hanging.length > 0 ? ({ value: undefined } as never) : new Promise<never>(() => {})))
+  let slowLeft = slowFullReads
+  on('clock.sleep', () => (hanging.length > 0 || slowFullReads > 0 ? ({ value: undefined } as never) : new Promise<never>(() => {})))
   on('mcp.call', (_, e: { tool: string; args: Record<string, unknown> }) => {
     calls.push({ tool: e.tool, args: e.args })
 
     if (hanging.includes(e.tool)) {
+      return new Promise<never>(() => {})
+    }
+
+    if (e.tool === 'release_get' && e.args.view === 'full' && slowLeft > 0) {
+      slowLeft -= 1
+
       return new Promise<never>(() => {})
     }
 
@@ -257,15 +335,15 @@ const engine = (on: On, fixture: Fixture = {}) => {
       })
     }
 
-    // The real answer for a release document past the MCP client's output limit.
+    // A release document from another repository, past the MCP client's output limit.
     if (e.tool === 'release_get' && e.args.project === 'laravel-swarm') {
-      return { value: { content: [{ type: 'text' as const, text: 'Error: result (1,012,345 characters) exceeds maximum allowed tokens' }], isError: false } }
+      return { value: { content: [{ type: 'text' as const, text: TOO_LARGE }], isError: false } }
     }
 
     if (e.tool === 'release_get') {
-      return text({
+      const document = {
         slug: 'claude-mod',
-        config: { release_branch: 'release/claude-mod' },
+        config: { release_branch: 'release/claude-mod', topic_branch_pattern: '{type}/{version}-{slug}' },
         ...(releaseAutonomy === undefined ? {} : { autonomy: releaseAutonomy }),
         ...(dispatchRuns === undefined ? {} : { dispatch_runs: dispatchRuns }),
         components: [
@@ -288,8 +366,30 @@ const engine = (on: On, fixture: Fixture = {}) => {
             topic_branch: 'feat/claude-mod-live-touches',
             pull_request: null,
           },
-        ],
-      })
+        ] as FixtureComponent[],
+      }
+
+      if (e.args.view === 'summary' && summaryText !== undefined) {
+        return { value: { content: [{ type: 'text' as const, text: summaryText }], isError: false } }
+      }
+
+      if (e.args.view === 'summary') {
+        return text(summaryOf(document, { 'c-guard': mode, 'c-touches': elsewhereMode }, !noRunCount))
+      }
+
+      return oversized ? { value: { content: [{ type: 'text' as const, text: TOO_LARGE }], isError: false } } : text(document)
+    }
+
+    // The part's effective policy, or the release's (AutonomyDocuments): the
+    // workspace's switch and each value with its layer, no approval.
+    if (e.tool === 'autonomy_get') {
+      const enabled = (releaseAutonomy as { enabled?: boolean } | null | undefined)?.enabled ?? false
+
+      return text(
+        e.args.component === undefined
+          ? { scope: 'release', enabled, policy: (releaseAutonomy as { policy?: unknown } | null | undefined)?.policy ?? {} }
+          : { scope: 'part', enabled, policy: (autonomy as { policy?: unknown } | undefined)?.policy ?? {} },
+      )
     }
 
     if (e.tool === 'touch_conflicts') {
@@ -466,7 +566,7 @@ test('a beat the store refuses names the allow rule; a lost lease is named', asy
 
   await start($)
 
-  expect(statuses.at(-1)).toMatch(/1 claim held here · 4 findings open · beat refused: allow its 8 store tools \(plugin README, "Auto mode"\)$/)
+  expect(statuses.at(-1)).toMatch(/1 claim held here · 4 findings open · beat refused: allow its 9 store tools \(plugin README, "Auto mode"\)$/)
 })
 
 test('two refused beats make one note', async ($, on) => {
@@ -1163,7 +1263,7 @@ test('a refused read names the allow rule in full to the agent, and in short in 
   await start($)
 
   expect(context(await edit($, `${ROOT}/app/x.php`))).toMatch(/refused the check; allow .*touch_conflicts, mcp__plugin_marshall_marshall__record_touches\)/)
-  expect(toasts.at(-1)).toBe('Marshall could not check this edit against other agents: the store refused the check; allow its 8 store tools (plugin README, "Auto mode")')
+  expect(toasts.at(-1)).toBe('Marshall could not check this edit against other agents: the store refused the check; allow its 9 store tools (plugin README, "Auto mode")')
 })
 
 test('a check the store has switched off lets the edit run and says it ran unchecked', async ($, on) => {
@@ -1509,6 +1609,390 @@ test('an autonomy check that cannot read the release lets the command run and sa
   expect(toasts.join('\n')).toMatch(/ran unchecked/)
 })
 
+// ── A release past the MCP client's output limit ──────────────────────────
+
+const fullReads = (calls: { tool: string; args: Record<string, unknown> }[]) => calls.filter(({ tool, args }) => tool === 'release_get' && args.view !== 'summary')
+
+const said = (ran: { context?: readonly string[] }) => (ran.context ?? []).join('\n')
+
+test('a release too large to read in full: a supervised merge and create are checked from its summary', async ($, on) => {
+  // A failed command, so no observer reads the release after it.
+  const { calls, commands, toasts } = engine(on, { oversized: true, mode: 'supervised', autonomy: autonomyAt('suggest'), bashIsError: true })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+  const created = await bash($, create)
+
+  expect(merged.deny).toBeUndefined()
+  expect(created.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 701', create])
+  expect(said(merged) + said(created) + toasts.join('\n')).not.toMatch(/unchecked/)
+  expect(fullReads(calls)).toEqual([])
+})
+
+test('a release too large to read in full: an autonomous part at level merge merges and opens its PR, checked, with no full read', async ($, on) => {
+  const { calls, commands, toasts } = engine(on, { oversized: true, mode: 'autonomous', autonomy: autonomyAt('merge'), releaseAutonomy: releaseOn('person'), bashIsError: true })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+  const created = await bash($, create)
+
+  expect(merged.deny).toBeUndefined()
+  expect(created.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 701', create])
+  expect(said(merged) + said(created) + toasts.join('\n')).not.toMatch(/unchecked/)
+  expect(fullReads(calls)).toEqual([])
+})
+
+test('a release too large to read in full: its release PR merges, checked, when no autonomous run is open on it', async ($, on) => {
+  const { calls, commands, toasts } = engine(on, {
+    oversized: true,
+    branch: 'release/claude-mod',
+    localWorktree: '/elsewhere',
+    prs: { '702': releasePr },
+    releaseAutonomy: releaseOn('person'),
+    dispatchRuns: [{ closed_at: '2026-11-09T09:00:00Z' }],
+    bashIsError: true,
+  })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 702')
+
+  expect(merged.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 702'])
+  expect(said(merged) + toasts.join('\n')).not.toMatch(/unchecked/)
+  expect(fullReads(calls)).toEqual([])
+})
+
+test('a release too large to read in full: an autonomous pr_and_wait part whose PR it records is held, since its approval cannot be read', async ($, on) => {
+  const { commands, toasts, calls } = engine(on, {
+    oversized: true,
+    mode: 'autonomous',
+    componentState: 'proposed',
+    pullRequest: { number: 701, url: openPr.url },
+    autonomy: autonomyAt('pr_and_wait', { id: 'a1', approved_by: { display_name: 'Pat' }, approved_at: '2026-11-09T10:00:00Z', head_sha: null }),
+    releaseAutonomy: releaseOn('agent'),
+  })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+
+  expect(merged.deny).toMatch(
+    /guard-mod is at autonomy level pr_and_wait \(set on the part\) and this claim is autonomous, but Marshall could not read release claude-mod in full to see whether a person approved its merge \(Marshall's release_get answer was not JSON: "Error: result \(132,096 characters across 1 line\) exceeds maximum allowed tokens\."\)\. It holds the merge.*a person can merge it themselves/,
+  )
+  expect(merged.deny).toMatch(/Approving the merge in Marshall does not clear this while the release cannot be read in full; a person can merge it themselves/)
+  expect(merged.deny).not.toMatch(/\/Users\/someone/)
+  expect(commands).toEqual([])
+  expect(toasts.at(-1)).toBe("Marshall held a merge: it could not read claude-mod to see guard-mod's approval")
+  expect(calls.filter(({ tool }) => tool === 'autonomy_get').map(({ args }) => args)).toEqual([{ component: 'c-guard' }])
+  expect(fullReads(calls)).toHaveLength(1)
+})
+
+const approvedPrAndWait = {
+  mode: 'autonomous' as const,
+  componentState: 'proposed',
+  pullRequest: { number: 701, url: openPr.url },
+  autonomy: autonomyAt('pr_and_wait', { id: 'a1', approved_by: { display_name: 'Pat' }, approved_at: '2026-11-09T10:00:00Z', head_sha: null }),
+  releaseAutonomy: releaseOn('agent'),
+  bashIsError: true,
+}
+
+test('a store too slow for one full read is asked again, so an approved pr_and_wait merge runs, checked', async ($, on) => {
+  const { calls, commands, toasts } = engine(on, { ...approvedPrAndWait, slowFullReads: 1 })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+
+  expect(merged.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 701'])
+  expect(said(merged) + toasts.join('\n')).not.toMatch(/unchecked/)
+  expect(fullReads(calls)).toHaveLength(2)
+})
+
+test('a store too slow for two full reads holds an approved pr_and_wait merge and names the wait', async ($, on) => {
+  const { calls, commands } = engine(on, { ...approvedPrAndWait, slowFullReads: 2 })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+
+  expect(merged.deny).toMatch(/could not read release claude-mod in full to see whether a person approved its merge \(the store did not answer release_get within 3 s\)/)
+  expect(commands).toEqual([])
+  expect(fullReads(calls)).toHaveLength(2)
+})
+
+test('a release too large to read in full: a suggest part whose PR it records does not merge', async ($, on) => {
+  const { commands } = engine(on, { oversized: true, mode: 'autonomous', pullRequest: { number: 701, url: openPr.url }, autonomy: autonomyAt('suggest'), releaseAutonomy: releaseOn('agent') })
+
+  await start($)
+
+  expect((await bash($, 'gh pr merge 701')).deny).toMatch(/guard-mod is at autonomy level suggest \(set on the part\) and this claim is autonomous: it does not land/)
+  expect(commands).toEqual([])
+})
+
+test('a release too large to read in full: with autonomy off for the workspace, a pr_and_wait part it records merges, checked', async ($, on) => {
+  const { commands, toasts } = engine(on, {
+    oversized: true,
+    mode: 'autonomous',
+    pullRequest: { number: 701, url: openPr.url },
+    autonomy: autonomyAt('pr_and_wait'),
+    releaseAutonomy: releaseOn('agent', null, false),
+    bashIsError: true,
+  })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+
+  expect(merged.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 701'])
+  expect(said(merged) + toasts.join('\n')).not.toMatch(/unchecked/)
+})
+
+test('a release too large to read in full: a pr_and_wait part with no recorded PR could own this one, so the merge is held', async ($, on) => {
+  const { commands, toasts } = engine(on, { oversized: true, mode: 'autonomous', autonomy: autonomyAt('pr_and_wait'), releaseAutonomy: releaseOn('agent'), bashIsError: true })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+
+  expect(merged.deny).toMatch(
+    /guard-mod is at autonomy level pr_and_wait \(set on the part\) and this claim is autonomous, but Marshall could not read release claude-mod in full to tell whether this pull request is that part's or whether a person approved its merge \(Marshall's release_get answer was not JSON: "Error: result \(132,096 characters.*\)\. It holds the merge.*a person can merge it themselves/,
+  )
+  expect(commands).toEqual([])
+  expect(toasts.at(-1)).toBe("Marshall held a merge: it could not read claude-mod to tell whether it is guard-mod's")
+})
+
+test('a release too large to read in full: a suggest part with no recorded PR could own this one, so the merge is held', async ($, on) => {
+  const { commands } = engine(on, { oversized: true, mode: 'autonomous', autonomy: autonomyAt('suggest'), releaseAutonomy: releaseOn('agent'), bashIsError: true })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+
+  expect(merged.deny).toMatch(/guard-mod is at autonomy level suggest \(set on the part\) and this claim is autonomous: it does not land, and Marshall could not read release claude-mod in full to tell whether this pull request is that part's .*It holds the merge as if it were/)
+  expect(commands).toEqual([])
+})
+
+test('a release too large to read in full: with autonomy off, a gated part with no recorded PR holds nothing back', async ($, on) => {
+  const { commands, toasts } = engine(on, { oversized: true, mode: 'autonomous', autonomy: autonomyAt('pr_and_wait'), releaseAutonomy: releaseOn('agent', null, false), bashIsError: true })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+
+  expect(merged.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 701'])
+  expect(said(merged) + toasts.join('\n')).not.toMatch(/unchecked/)
+})
+
+test('a release too large to read in full: another PR than the one a gated part records merges, checked, with no full read', async ($, on) => {
+  const other: Pr = { ...openPr, number: 799, url: 'https://github.com/o/r/pull/799' }
+  const { calls, commands, toasts } = engine(on, {
+    oversized: true,
+    mode: 'autonomous',
+    componentState: 'proposed',
+    pullRequest: { number: 701, url: openPr.url },
+    prs: { '701': openPr, '799': other },
+    autonomy: autonomyAt('pr_and_wait'),
+    releaseAutonomy: releaseOn('agent'),
+    bashIsError: true,
+  })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 799')
+
+  expect(merged.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 799'])
+  expect(said(merged) + toasts.join('\n')).not.toMatch(/unchecked/)
+  expect(fullReads(calls)).toEqual([])
+})
+
+test('a release too large to read in full: a suggest part could own a new PR it cannot tie by branch, so the create is held', async ($, on) => {
+  const { commands, toasts } = engine(on, { oversized: true, mode: 'autonomous', autonomy: autonomyAt('suggest'), releaseAutonomy: releaseOn('agent'), bashIsError: true })
+
+  await start($)
+  const ran = await bash($, `${create} --head feat/claude-mod-something-else`)
+
+  expect(ran.deny).toMatch(
+    /guard-mod is at autonomy level suggest \(set on the part\) and this claim is autonomous, so it reports back instead of opening a pull request, and Marshall could not read release claude-mod in full to tell whether this pull request is that part's \(Marshall's release_get answer was not JSON.*It holds the pull request as if it were.*A person can open it themselves/,
+  )
+  expect(commands).toEqual([])
+  expect(toasts.at(-1)).toBe("Marshall held a pull request: it could not read claude-mod to tell whether it is guard-mod's")
+})
+
+test('a release too large to read in full: a suggest part could own even a new PR from the release branch, so the create is held', async ($, on) => {
+  const { commands } = engine(on, { oversized: true, mode: 'autonomous', autonomy: autonomyAt('suggest'), releaseAutonomy: releaseOn('agent'), bashIsError: true })
+
+  await start($)
+  const ran = await bash($, 'gh pr create --base main --head release/claude-mod --title "claude-mod" --body-file /tmp/b.md')
+
+  expect(ran.deny).toMatch(/guard-mod is at autonomy level suggest .*could not read release claude-mod in full to tell whether this pull request is that part's/)
+  expect(commands).toEqual([])
+})
+
+test('a release too large to read in full: a session holding a pr_and_wait claim with no recorded PR leaves even the release PR to a person', async ($, on) => {
+  const { commands } = engine(on, {
+    oversized: true,
+    branch: 'release/claude-mod',
+    prs: { '702': releasePr },
+    mode: 'autonomous',
+    autonomy: autonomyAt('pr_and_wait'),
+    releaseAutonomy: releaseOn('agent'),
+    bashIsError: true,
+  })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 702')
+
+  expect(merged.deny).toMatch(/guard-mod is at autonomy level pr_and_wait .*could not read release claude-mod in full to tell whether this pull request is that part's or whether a person approved its merge/)
+  expect(commands).toEqual([])
+})
+
+const oversizedReleaseMerge = (name: string, fixture: Fixture, unchecked: RegExp | undefined) =>
+  test(name, async ($, on) => {
+    const { commands, toasts } = engine(on, {
+      oversized: true,
+      branch: 'release/claude-mod',
+      localWorktree: '/elsewhere',
+      prs: { '702': releasePr },
+      dispatchRuns: [{ closed_at: null }],
+      bashIsError: true,
+      ...fixture,
+    })
+
+    await start($)
+    const merged = await bash($, 'gh pr merge 702')
+
+    expect(merged.deny).toBeUndefined()
+    expect(commands).toEqual(['gh pr merge 702'])
+
+    if (unchecked === undefined) {
+      expect(said(merged) + toasts.join('\n')).not.toMatch(/unchecked/)
+    } else {
+      expect(said(merged)).toMatch(unchecked)
+    }
+  })
+
+oversizedReleaseMerge(
+  'a release too large to read in full, with an autonomous run open and its merge to main person: the release PR runs, unchecked, and says why',
+  { releaseAutonomy: releaseOn('person') },
+  /did not check this merge \(an autonomous run is open on claude-mod and its merge to main needs a person, but Marshall could not read it in full to see whether a person approved it \(Marshall's release_get answer was not JSON.*the store still refuses the deploy's merging step until one has\); it ran unchecked/,
+)
+oversizedReleaseMerge('a release too large to read in full, with a run open and its merge to main agent: the release PR merges, checked', { releaseAutonomy: releaseOn('agent') }, undefined)
+oversizedReleaseMerge('a release too large to read in full, with a run open and autonomy off: the release PR merges, checked', { releaseAutonomy: releaseOn('person', null, false) }, undefined)
+
+test('a release too large to read in full whose part policy cannot be read either: the merge runs and names both causes', async ($, on) => {
+  const { commands } = engine(on, {
+    oversized: true,
+    mode: 'autonomous',
+    pullRequest: { number: 701, url: openPr.url },
+    autonomy: autonomyAt('pr_and_wait'),
+    releaseAutonomy: releaseOn('agent'),
+    failing: { autonomy_get: 'autonomy_get: server error' },
+    bashIsError: true,
+  })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+
+  expect(merged.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 701'])
+  expect(said(merged)).toMatch(
+    /did not check this merge \(Marshall could not read claude-mod in full \(Marshall's release_get answer was not JSON: .*\) nor guard-mod's autonomy policy \(autonomy_get: server error\)\); it ran unchecked/,
+  )
+})
+
+test('a release too large to read in full whose part policy read is refused: the merge runs and names the allow rule', async ($, on) => {
+  const { commands, toasts } = engine(on, {
+    oversized: true,
+    mode: 'autonomous',
+    pullRequest: { number: 701, url: openPr.url },
+    autonomy: autonomyAt('pr_and_wait'),
+    releaseAutonomy: releaseOn('agent'),
+    failing: { autonomy_get: 'Permission to use mcp__plugin_marshall_marshall__autonomy_get has been denied' },
+    bashIsError: true,
+  })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 701')
+
+  expect(merged.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 701'])
+  expect(said(merged)).toMatch(/nor guard-mod's autonomy policy \(the store refused the read; allow mcp__plugin_marshall_marshall__.*autonomy_get/)
+  expect(toasts.at(-1)).toMatch(/the store refused the read; allow its 9 store tools \(plugin README, "Auto mode"\)/)
+  expect(toasts.at(-1)?.includes('mcp__plugin_marshall_marshall__')).toBe(false)
+})
+
+test('a release too large to read in full: with autonomy off, a suggest part opens its PR, checked', async ($, on) => {
+  const { calls, commands, toasts } = engine(on, { oversized: true, mode: 'autonomous', autonomy: autonomyAt('suggest'), releaseAutonomy: releaseOn('agent', null, false), bashIsError: true })
+
+  await start($)
+  const ran = await bash($, `${create} --head feat/claude-mod-something-else`)
+
+  expect(ran.deny).toBeUndefined()
+  expect(commands).toEqual([`${create} --head feat/claude-mod-something-else`])
+  expect(said(ran) + toasts.join('\n')).not.toMatch(/unchecked/)
+  expect(calls.filter(({ tool }) => tool === 'autonomy_get').map(({ args }) => args)).toEqual([{ component: 'c-guard' }])
+})
+
+test('a release too large to read in full whose release policy cannot be read either: the release PR runs and names both causes', async ($, on) => {
+  const { commands } = engine(on, {
+    oversized: true,
+    branch: 'release/claude-mod',
+    localWorktree: '/elsewhere',
+    prs: { '702': releasePr },
+    releaseAutonomy: releaseOn('person'),
+    dispatchRuns: [{ closed_at: null }],
+    failing: { autonomy_get: 'autonomy_get: server error' },
+    bashIsError: true,
+  })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 702')
+
+  expect(merged.deny).toBeUndefined()
+  expect(commands).toEqual(['gh pr merge 702'])
+  expect(said(merged)).toMatch(
+    /did not check this merge \(Marshall could not read claude-mod in full \(Marshall's release_get answer was not JSON: .*\) nor its autonomy policy \(autonomy_get: server error\)\); it ran unchecked/,
+  )
+})
+
+test('a summary that is not JSON on the part check lets a create run and names the cause', async ($, on) => {
+  const { commands } = engine(on, { summaryText: TOO_LARGE, mode: 'autonomous', autonomy: autonomyAt('suggest'), releaseAutonomy: releaseOn('agent'), bashIsError: true })
+
+  await start($)
+  const created = await bash($, create)
+
+  expect(created.deny).toBeUndefined()
+  expect(commands).toEqual([create])
+  expect(said(created)).toMatch(/did not check this pull request \(the guard failed: Marshall's release_get answer was not JSON: "Error: result \(132,096 characters/)
+})
+
+test('a summary that is not JSON names the tool and quotes how it starts, never the path after', async ($, on) => {
+  const { commands } = engine(on, { summaryText: TOO_LARGE, branch: 'release/claude-mod', localWorktree: '/elsewhere', prs: { '702': releasePr }, bashIsError: true })
+
+  await start($)
+  const merged = await bash($, 'gh pr merge 702')
+
+  expect(commands).toEqual(['gh pr merge 702'])
+  expect(said(merged)).toMatch(
+    /did not check this merge \(the guard failed: Marshall's release_get answer was not JSON: "Error: result \(132,096 characters across 1 line\) exceeds maximum allowed tokens\."\); it ran unchecked/,
+  )
+  expect(said(merged)).not.toMatch(/\/Users\/someone/)
+})
+
+test('a store whose summary has no open-run count reads the release PR in full, as before', async ($, on) => {
+  const { commands } = engine(on, {
+    noRunCount: true,
+    branch: 'release/claude-mod',
+    localWorktree: '/elsewhere',
+    prs: { '702': releasePr },
+    releaseAutonomy: releaseOn('person'),
+    dispatchRuns: [{ closed_at: null }],
+  })
+
+  await start($)
+
+  expect((await bash($, 'gh pr merge 702')).deny).toMatch(/claude-mod's merge to main needs a person/)
+  expect(commands).toEqual([])
+})
+
 // ── Which claims the guard reads ───────────────────────────────────────────
 
 const releaseReads = (calls: { tool: string; args: Record<string, unknown> }[]) =>
@@ -1596,7 +2080,7 @@ test('a claim my_claims shows paused stops every tool call here but the reads, t
   expect((await edit($, `${ROOT}/app/x.php`)).deny).toMatch(/is paused by Pat Lee/)
   expect((await $.tool.call({ tool: 'Read', file_path: `${ROOT}/a.php` } as never)).deny).toMatch(/is paused/)
 
-  for (const tool of ['release_get', 'heartbeat_claim', 'worker_resume', 'release_claim', 'worker_list', 'autonomy_get']) {
+  for (const tool of ['release_get', 'heartbeat_claim', 'worker_resume', 'release_claim', 'worker_list', 'worker_performance', 'autonomy_get']) {
     expect((await $.tool.call({ tool: `mcp__plugin_marshall_marshall__${tool}`, component: 'c-guard' } as never)).deny).toBeUndefined()
   }
 

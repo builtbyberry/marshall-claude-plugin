@@ -67,6 +67,9 @@ Changing what either of those skills does is **out of scope** (see Guardrails).
   be confirmed is accounted for. See **Gate records** below — it is how the loop's
   rigour is read back by the next session.
 
+- `mcp__plugin_marshall_marshall__record_ci_run` — record each **CI run** Step 9 waits on, green or red,
+  against the head commit it watched. See **Wait on CI, and record each run** in
+  Step 9 — it is what a worker's red CI is read from.
 - `mcp__plugin_marshall_marshall__component_update` — write the part's **landing facts** at
   Step 9: its closing summary, its pull request and its merge commit. See **The
   landing facts** below — they are what the release's record says this part did.
@@ -879,6 +882,37 @@ can be fixed inside the acceptance criteria.
   When the part already carries this PR as its `pull_request`, leave `pull_request`
   out and send `closing_summary` alone. On a resumed run that finds the summary
   already on the part, send it again only if this run changed what it should say.
+- **Wait on CI, and record each run.** Before any merge, wait for the PR's checks
+  and record what they said — once per run of the checks you wait on:
+  1. **Keep the claim alive.** Beat it before the wait and keep beating it while the
+     wait runs — but only a hold you still own: the hold `in_progress` took for you
+     was let go when the part moved to `proposed`, and needs no beat and no new
+     claim. A `lease_lost` or `worker_paused` on a beat is handled as everywhere else.
+  2. **Read the head you are watching:** `gh pr view <N> --json headRefOid --jq .headRefOid`.
+  3. **Wait for the checks,** at most 30 minutes in all: `gh pr checks <N> --watch`. Run
+     it in the background where the host can, beating the claim while it runs;
+     otherwise with the longest timeout the host allows, and when the host stops it
+     before the checks finish, run it again until they do or the 30 minutes are up —
+     a host's own command timeout is not "a wait that did not finish". Its exit code
+     is not the outcome — a red run exits non-zero and must still be recorded, so
+     never chain the record on the wait succeeding.
+  4. **Read the outcome** with `gh pr checks <N> --json bucket,name`, then read the
+     head again. If the head changed since step 2 (someone pushed), the result is not
+     that commit's: record nothing and start again at step 2.
+  5. **Map it:** any check in bucket `fail` → `red`; every check `pass` or `skipping`
+     → `green`. A `cancel`, no checks at all, or a wait that did not finish (the
+     30 minutes ran out, a sign-in or network failure, checks still `pending`) is **not a CI
+     result: record nothing**, and say so in one line.
+  6. **Record it:**
+     `mcp__plugin_marshall_marshall__record_ci_run { component, outcome: "green" | "red", commit: <the head from step 2>, agent: "claude-code", machine }`.
+
+  A red run is hard stop 2's one fix attempt: fix it, push, and wait on the new run
+  from step 2 — it is recorded again, so a red, its fix and the green rerun are two
+  records; a second red is hard stop 2. The record is a note, not a gate: refused
+  `worker_performance_disabled`, an unknown tool (an older store) or an unreachable
+  store, say so in one line and carry on — a run not recorded is not counted, and
+  there is no outbox for it. `worker_paused` is the pause itself and stops the loop
+  as everywhere else. Never merge on red, and never on a run you could not read.
 - **Then check the gates the project requires**, before the PR is merged. Read
   `config.required_gates` from `mcp__plugin_marshall_marshall__release_get` (an absent key, from a store
   older than the setting, requires none). If a required gate still has
